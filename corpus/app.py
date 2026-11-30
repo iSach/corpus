@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from .config import Settings, ROOT
 from .accounts import Accounts, install_routes as install_account_routes
+from .agent import MCP_PATH, install_mcp, library_route
 from .db import connection, initialize, validate_paper, find_duplicate, duplicate_candidates, add_run, write_paper, get_paper, search, readonly_sql
 from .query import QueryError, compile_query
 from .exporting import export_papers, export_papers_list, get_preferences, save_preferences, set_exclusions
@@ -108,7 +109,8 @@ def create_app(settings=None):
             finally: settings.current.reset(scope)
             if member['status']=='active': start_workers(user_id)
         try:
-            yield
+            async with mcp_manager.run():
+                yield
         finally:
             worker_stop.set()
             for group in tasks.values():
@@ -119,70 +121,101 @@ def create_app(settings=None):
     app.state.settings=owner_settings
     app.state.accounts=accounts
     app.state.passkeys=passkeys
-    def authenticated(request):
-        return accounts.session_user(request) is not None
+    public_routes = {'/api/session', '/api/login', '/api/config', '/api/passkeys/authenticate/options',
+                     '/api/passkeys/authenticate/verify', '/api/invitations/inspect', '/api/invitations/accept'}
+    review_agent_routes = {'/api/review/work', '/api/review/text', '/api/review/assessments'}
+
+    def reject_key(message):
+        return JSONResponse({'detail': message}, status_code=401, headers={'WWW-Authenticate': 'Bearer'})
+
     @app.middleware('http')
-    async def gate(request,call_next):
-        path=request.url.path
-        length=request.headers.get('content-length')
-        # Only an uploaded PDF may be larger than an ordinary JSON request.
-        limit=owner_settings.pdf_max_bytes if path=='/api/catalog/pdf' else 2_000_000
-        too_large=JSONResponse({'detail':f'Request exceeds {limit//1_000_000} MB'},status_code=413)
+    async def gate(request, call_next):
+        path, method = request.url.path, request.method
+        supplied = request.headers.get('authorization', '')
+        is_mcp = path == MCP_PATH
+        is_api = path.startswith('/api/')
+        user_id, agent_kind, user = None, None, None
+        if is_mcp or (supplied and is_api):
+            user_id = accounts.key_user(supplied, 'library')
+            if user_id:
+                if not is_mcp and not library_route(method, path):
+                    return JSONResponse({'detail': 'This endpoint requires a browser session'}, status_code=403)
+                agent_kind = 'library'
+            elif not is_mcp and (path == '/api/ingest' or path in review_agent_routes):
+                user_id = accounts.key_user(supplied, 'ingest')
+                server_token = owner_settings.ingest_token
+                if not user_id and server_token and hmac.compare_digest(
+                    supplied.encode(), ('Bearer '+server_token).encode()
+                ):
+                    user_id = 'owner'
+                if user_id:
+                    agent_kind = 'ingest'
+            if not user_id:
+                return reject_key('A valid Corpus Bearer key is required')
+        elif path == '/api/ingest':
+            return reject_key('A valid ingest Bearer token is required')
+        elif is_api:
+            user = accounts.session_user(request)
+            if not user and path not in public_routes:
+                return JSONResponse({'detail': 'Sign in to Corpus'}, status_code=401)
+            if user:
+                user_id = user['id']
+        request.state.agent_kind = agent_kind
+        request.state.authenticated = user_id is not None
+
+        origin = request.headers.get('origin')
+        if origin and (is_mcp or (not agent_kind and method not in ('GET', 'HEAD', 'OPTIONS'))):
+            allowed_origin = (owner_settings.public_origin or str(request.base_url)) if is_mcp else str(request.base_url)
+            if origin.rstrip('/') != allowed_origin.rstrip('/'):
+                return JSONResponse({'detail': 'Cross-origin writes are not allowed'}, status_code=403)
+
+        limit = owner_settings.pdf_max_bytes if path == '/api/catalog/pdf' else 2_000_000
+        too_large = JSONResponse({'detail': f'Request exceeds {limit//1_000_000} MB'}, status_code=413)
+        length = request.headers.get('content-length')
         if length:
             try:
-                if int(length)>limit: return too_large
-            except ValueError: return JSONResponse({'detail':'Invalid Content-Length'},status_code=400)
-        # Bound streaming/chunked bodies too, before FastAPI parses JSON.
-        if request.method in ('POST','PUT','PATCH'):
-            chunks=[]; size=0
+                if int(length) > limit:
+                    return too_large
+            except ValueError:
+                return JSONResponse({'detail': 'Invalid Content-Length'}, status_code=400)
+        # Bound streaming/chunked bodies too, before FastAPI or the MCP SDK parses JSON.
+        if method in ('POST', 'PUT', 'PATCH'):
+            chunks = []
+            size = 0
             async for chunk in request.stream():
-                size+=len(chunk)
-                if size>limit: return too_large
+                size += len(chunk)
+                if size > limit:
+                    return too_large
                 chunks.append(chunk)
-            request._body=b''.join(chunks)
-        public=path in ('/api/session','/api/login','/api/config','/api/passkeys/authenticate/options','/api/passkeys/authenticate/verify','/api/invitations/inspect','/api/invitations/accept')
-        agent_route = path=='/api/ingest' or (path in ('/api/review/work','/api/review/text','/api/review/assessments') and bool(request.headers.get('authorization')))
-        if agent_route:
-            supplied=request.headers.get('authorization','')
-            # The shared server token targets the owner library; a personal token targets its account's library.
-            if not hmac.compare_digest(supplied,'Bearer '+owner_settings.ingest_token) and not accounts.ingest_token_user(supplied): return JSONResponse({'detail':'A valid ingest Bearer token is required'},status_code=401)
-        elif path.startswith('/api/') and not public and not authenticated(request):
-            return JSONResponse({'detail':'Sign in to Corpus'},status_code=401)
-        if request.method not in ('GET','HEAD','OPTIONS') and not agent_route:
-            origin=request.headers.get('origin')
-            if origin and origin.rstrip('/')!=str(request.base_url).rstrip('/'):
-                return JSONResponse({'detail':'Cross-origin writes are not allowed'},status_code=403)
-        response=await call_next(request)
-        response.headers['X-Content-Type-Options']='nosniff'
-        response.headers['Referrer-Policy']='same-origin'
-        response.headers['X-Frame-Options']='DENY'
-        if path.startswith('/api/'): response.headers['Cache-Control']='no-store'
-        return response
-    @app.middleware('http')
-    async def library_scope(request,call_next):
-        path=request.url.path
-        user=accounts.session_user(request)
-        agent_route=path=='/api/ingest' or (path in ('/api/review/work','/api/review/text','/api/review/assessments') and bool(request.headers.get('authorization')))
-        user_id=user['id'] if user and not agent_route else 'owner'
-        if agent_route: user_id=accounts.ingest_token_user(request.headers.get('authorization','')) or 'owner'
-        if path=='/api/config' and not user and request.query_params.get('email'):
-            selected=accounts.by_email(request.query_params['email'])
-            if selected and selected['status']=='active': user_id=selected['id']
-        if path in ('/api/passkeys/authenticate/options','/api/passkeys/authenticate/verify'):
-            ip=request.client.host if request.client else 'unknown'
-            if not limits.allow('passkey-select:'+ip,30,300):
-                return JSONResponse({'detail':'Too many attempts; try again in five minutes'},status_code=429)
-            selected=accounts.by_email(request.query_params.get('email',''))
-            if not selected or selected['status']!='active':
-                return JSONResponse({'detail':'Passkey sign-in is unavailable. Check your email or use your password.'},status_code=400)
-            user_id=selected['id']
-        scope=settings.current.set(accounts.library(user_id))
-        identity=accounts.user_id.set(user_id)
+            request._body = b''.join(chunks)
+
+        if path == '/api/config' and not user_id and request.query_params.get('email'):
+            selected = accounts.by_email(request.query_params['email'])
+            if selected and selected['status'] == 'active':
+                user_id = selected['id']
+        if path in ('/api/passkeys/authenticate/options', '/api/passkeys/authenticate/verify'):
+            ip = request.client.host if request.client else 'unknown'
+            if not limits.allow('passkey-select:'+ip, 30, 300):
+                return JSONResponse({'detail': 'Too many attempts; try again in five minutes'}, status_code=429)
+            selected = accounts.by_email(request.query_params.get('email', ''))
+            if not selected or selected['status'] != 'active':
+                return JSONResponse({'detail': 'Passkey sign-in is unavailable. Check your email or use your password.'}, status_code=400)
+            user_id = selected['id']
+
+        user_id = user_id or 'owner'
+        scope = settings.current.set(accounts.library(user_id))
+        identity = accounts.user_id.set(user_id)
         try:
-            return await call_next(request)
+            response = await call_next(request)
         finally:
             accounts.user_id.reset(identity)
             settings.current.reset(scope)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'same-origin'
+        response.headers['X-Frame-Options'] = 'DENY'
+        if is_api or is_mcp:
+            response.headers['Cache-Control'] = 'no-store'
+        return response
     @app.exception_handler(QueryError)
     async def query_error(request,e): return JSONResponse({'detail':{'message':e.message,'position':e.position}},status_code=400)
     @app.exception_handler(ValueError)
@@ -191,14 +224,16 @@ def create_app(settings=None):
     async def database_error(request,e): return JSONResponse({'detail':str(e)},status_code=400)
     @app.get('/api/config')
     def config(request:Request):
-        with connection(settings,True) as db: fields=[dict(r) for r in db.execute('SELECT id,label,symbol,color FROM fields ORDER BY rowid')] if authenticated(request) else []
-        return {'fields':fields,'auth_required':not settings.dev,'sql_local_only':settings.sql_local_only,'passkeys':passkeys.status(request), 'ai_review':{'enabled':ai_enabled(settings),'model':settings.ai_model,'backend':ai_backend(settings)} if authenticated(request) or settings.dev else None}
+        with connection(settings,True) as db: fields=[dict(r) for r in db.execute('SELECT id,label,symbol,color FROM fields ORDER BY rowid')] if request.state.authenticated else []
+        return {'fields':fields,'auth_required':not settings.dev,'sql_local_only':settings.sql_local_only,'passkeys':passkeys.status(request), 'ai_review':{'enabled':ai_enabled(settings),'model':settings.ai_model,'backend':ai_backend(settings)} if request.state.authenticated or settings.dev else None}
     @app.get('/api/topics')
     def topics():
         with connection(settings,True) as db: return {'topics':list_topics(db)}
     @app.post('/api/topics')
     def update_topic(body:dict):
-        with connection(settings) as db: return {'topic':save_topic(db,body)}
+        with connection(settings) as db:
+            db.execute('BEGIN IMMEDIATE')
+            return {'topic':save_topic(db,body)}
     @app.get('/api/session')
     def session(request:Request):
         user=accounts.session_user(request)
@@ -256,7 +291,7 @@ def create_app(settings=None):
         if not isinstance(body.get('title',''),str): raise ValueError('Title must be text')
         with connection(settings,True) as db: return {'candidates':duplicate_candidates(db,body,body.get('id'))}
     @app.post('/api/papers')
-    def save_paper(body:dict):
+    def save_paper(request:Request,body:dict):
         with connection(settings) as db:
             db.execute('BEGIN IMMEDIATE')
             pid=body.get('id'); old=get_paper(db,pid) if pid else None
@@ -266,7 +301,8 @@ def create_app(settings=None):
             if duplicate: raise HTTPException(409,{'message':'This paper already exists','duplicate':duplicate})
             run=None
             if not pid:
-                run=add_run(db,'manual','Added by hand')
+                agent = request.state.agent_kind == 'library'
+                run=add_run(db,'library-agent' if agent else 'manual','Added by API' if agent else 'Added by hand')
                 db.execute('UPDATE ingest_run SET accepted=1 WHERE id=?',(run,))
             pid=write_paper(db,p,run,pid,query='Added by hand')
             # An owner's venue is final: the published-version check never overrides it.
@@ -283,11 +319,12 @@ def create_app(settings=None):
         except ValueError: raise
         except Exception as e: raise HTTPException(502,'Metadata source unavailable: '+str(e)[:300])
     @app.post('/api/ingest')
-    def ingest(body:dict):
+    def ingest(request:Request,body:dict):
         if not limits.allow('ingest',20,60): raise HTTPException(429,'At most 20 ingest batches per minute')
         items=body.get('papers')
         if not isinstance(items,list) or not 1<=len(items)<=100: raise ValueError('papers must contain 1–100 proposals')
-        agent=body.get('agent',body.get('agent_identifier','ingest-agent')); query=body.get('query','')
+        default_agent = 'library-agent' if request.state.agent_kind == 'library' else 'ingest-agent'
+        agent=body.get('agent',body.get('agent_identifier',default_agent)); query=body.get('query','')
         if not isinstance(agent,str) or not agent.strip() or len(agent)>200 or not isinstance(query,str) or len(query)>4000: raise ValueError('Invalid agent or query')
         # Items that carry only an `identifier` (URL, DOI or arXiv id) are resolved
         # server-side first, outside the write transaction, so the network lookup
@@ -336,6 +373,8 @@ def create_app(settings=None):
             return {'run_id':run,'results':results,'queued':counts['accepted'],**counts}
     @app.post('/api/sql')
     def sql(request:Request,body:dict):
+        if request.state.agent_kind:
+            raise HTTPException(403, 'SQL requires a browser session')
         if settings.sql_local_only and (not request.client or request.client.host not in ('127.0.0.1','::1','testclient')): raise HTTPException(403,'SQL is restricted to localhost')
         return readonly_sql(settings,body.get('sql',''))
     @app.get('/api/smart-lists')
@@ -387,6 +426,21 @@ def create_app(settings=None):
         path=Path(r['local_path']).resolve()
         if not path.is_relative_to(settings.cache_dir) or not path.is_file(): raise HTTPException(404,'Cached PDF is missing')
         return FileResponse(path,media_type='application/pdf',filename=path.name,content_disposition_type='inline')
+    @app.get('/api/artifacts/{id}/page')
+    def artifact_page(id:int,page:int=1):
+        if page < 1:
+            raise ValueError('Page numbers start at 1')
+        with connection(settings,True) as db:
+            text = db.execute(
+                "SELECT t.text, (SELECT count(*) FROM pdf_text WHERE paper_id=a.paper_id AND artifact_id=a.id) pages "
+                "FROM artifacts a JOIN pdf_text t ON t.paper_id=a.paper_id AND t.artifact_id=a.id "
+                "WHERE a.id=? AND a.kind='pdf' AND a.fetch_status='cached' AND t.page=?", (id,page)
+            ).fetchone()
+        if not text:
+            raise HTTPException(404, 'Cached PDF page not found')
+        return {'artifact_id': id, 'page': page, 'pages': text['pages'], 'text': text['text']}
+
+    mcp_manager = install_mcp(app)
     app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
     @app.get('/')
     def index(): return FileResponse(ROOT/'static'/'index.html',media_type='text/html')

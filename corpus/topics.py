@@ -17,8 +17,8 @@ def save_topic(db, incoming):
     if not isinstance(incoming, dict):
         raise ValueError('A topic must be an object')
     topic = {}
-    old = db.execute('SELECT relevance_criteria,symbol,color FROM fields WHERE id=?', (incoming.get('id','') if isinstance(incoming.get('id',''),str) else '',)).fetchone()
-    kept = ('relevance_criteria', 'symbol', 'color')
+    old = db.execute('SELECT label,description,relevance_criteria,symbol,color FROM fields WHERE id=?', (incoming.get('id','') if isinstance(incoming.get('id',''),str) else '',)).fetchone()
+    kept = ('label', 'description', 'relevance_criteria', 'symbol', 'color')
     for key in ('id', 'label', 'description', 'relevance_criteria', 'symbol', 'color'):
         value = incoming.get(key, old[key] if key in kept and old else '')
         if not isinstance(value, str):

@@ -3,10 +3,11 @@ window.CorpusAccounts = function ({ h, api, render, toast, session, navigate }) 
   const params = new URLSearchParams(window.location.hash.slice(1));
   const token = params.get('invite');
   if (token) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  const emptyKey = () => ({ loaded: false, exists: false, created: null, secret: '', error: '' });
   const state = { token, invitation: null, inviteError: '', password: '', confirm: '', busy: false,
     loading: false, error: '', users: [], invitations: [], emailEnabled: false, origin: '', email: '', link: null,
     currentPassword: '', newPassword: '', accountEmail: '', resendKey: '', mailPending: false,
-    ingest: { loaded: false, exists: false, created: null, secret: '', error: '' },
+    ingest: emptyKey(), agent: emptyKey(),
     services: null, secrets: {}, servicesError: '' };
   const errorText = error => error.message || String(error);
   const date = value => new Date(value * 1000).toLocaleString();
@@ -47,7 +48,7 @@ window.CorpusAccounts = function ({ h, api, render, toast, session, navigate }) 
   async function load() {
     const user = session() && session().user;
     state.accountEmail = user && user.email || '';
-    if (user) loadIngestToken();
+    if (user) { loadKey('ingest'); loadKey('agent'); }
     if (!user || user.role !== 'admin') return;
     state.loading = true; state.error = ''; render();
     try {
@@ -154,39 +155,62 @@ window.CorpusAccounts = function ({ h, api, render, toast, session, navigate }) 
     } catch (error) { state.error = errorText(error); }
     finally { state.busy = false; render(); }
   }
-  async function loadIngestToken() {
-    try { Object.assign(state.ingest, await api('/api/account/ingest-token'), { loaded: true, error: '' }); }
-    catch (error) { state.ingest.error = errorText(error); }
+  const credentials = {
+    agent: {
+      path: '/api/account/api-key', title: 'API access', noun: 'key',
+      description: 'Connect an agent or script to your library. This key can read and change papers, topics, assessments, and Inbox decisions.',
+      revoke: 'Revoke this key? Connected agents and scripts will lose access.',
+      replace: 'Replace this key? Connected agents and scripts will need the new key.',
+    },
+    ingest: {
+      path: '/api/account/ingest-token', title: 'Browser extension', noun: 'token',
+      description: 'Use a personal ingest token to send papers from the Corpus browser extension to your Inbox.',
+      revoke: 'Revoke this token? The browser extension will stop saving until you generate a new one.',
+    },
+  };
+  async function loadKey(kind) {
+    const key = state[kind];
+    try { Object.assign(key, await api(credentials[kind].path), { loaded: true, error: '' }); }
+    catch (error) { key.error = errorText(error); }
     render();
   }
-  async function changeIngestToken(method) {
+  async function changeKey(kind, method) {
     if (state.busy) return;
-    if (method === 'DELETE' && !window.confirm('Revoke this token? The browser extension will stop saving until you generate a new one.')) return;
-    state.busy = true; state.ingest.error = ''; render();
+    const key = state[kind], settings = credentials[kind];
+    const confirmation = method === 'DELETE' ? settings.revoke : key.exists && settings.replace;
+    if (confirmation && !window.confirm(confirmation)) return;
+    state.busy = true; key.error = ''; render();
     try {
-      const data = await api('/api/account/ingest-token', { method });
-      state.ingest.secret = data.token || '';
-      Object.assign(state.ingest, { exists: data.exists, created: data.created, loaded: true });
-    } catch (error) { state.ingest.error = errorText(error); }
+      const { token, ...status } = await api(settings.path, { method });
+      Object.assign(key, status, { loaded: true, secret: token || '' });
+    } catch (error) { key.error = errorText(error); }
     finally { state.busy = false; render(); }
   }
-  async function copyIngestToken() {
-    try { await navigator.clipboard.writeText(state.ingest.secret); toast('Token copied'); }
-    catch (_) { toast('Copy failed; select the token and copy it by hand'); }
+  async function copyValue(value, label) {
+    try { await navigator.clipboard.writeText(value); toast(label + ' copied'); }
+    catch (_) { toast('Select the value and copy it by hand'); }
   }
-  function renderIngestToken() {
-    const t = state.ingest;
-    return h('section', { class: 'account-section' }, h('h2', null, 'Browser extension'),
-      h('p', { class: 'soft' }, 'A personal ingest token lets the Corpus browser extension save papers into your own Inbox. Treat it like a password. It only adds papers for your approval and cannot read your library.'),
-      t.secret ? h('div', null,
-        h('p', { class: 'soft' }, 'Copy this token now. It is shown only once.'),
-        h('input', { class: 'input', id: 'ingest-token-value', type: 'text', readonly: true, value: t.secret, onfocus: e => e.target.select() }),
-        h('button', { class: 'btn', type: 'button', onclick: copyIngestToken }, 'COPY')) : null,
-      !t.secret && t.exists ? h('p', { class: 'soft' }, `A token was created ${date(t.created)}.`) : null,
-      notice(t.error),
+  function renderKey(kind) {
+    const key = state[kind], settings = credentials[kind], noun = settings.noun.toUpperCase();
+    const mcpUrl = window.location.origin + '/mcp';
+    return h('section', { class: 'account-section' },
+      h('h2', null, settings.title),
+      h('p', { class: 'soft' }, settings.description),
+      key.secret ? h('div', null,
+        h('p', { class: 'soft' }, `Copy this ${settings.noun} now. It is shown only once.`),
+        h('input', { class: 'input', id: `${kind}-token-value`, ariaLabel: kind === 'agent' ? 'API key' : 'Ingest token',
+          type: 'text', readonly: true, value: key.secret, onfocus: e => e.target.select() }),
+        h('button', { class: 'btn', type: 'button', onclick: () => copyValue(key.secret, noun === 'KEY' ? 'API key' : 'Token') }, 'COPY')) : null,
+      !key.secret && key.exists ? h('p', { class: 'soft' }, `Created ${date(key.created)}.`) : null,
+      notice(key.error),
       h('div', { class: 'account-actions' },
-        h('button', { class: 'btn', type: 'button', disabled: state.busy || !t.loaded, onclick: () => changeIngestToken('POST') }, t.exists ? 'REPLACE TOKEN' : 'GENERATE TOKEN'),
-        t.exists ? h('button', { class: 'btn', type: 'button', disabled: state.busy, onclick: () => changeIngestToken('DELETE') }, 'REVOKE') : null));
+        h('button', { class: 'btn', type: 'button', disabled: state.busy || !key.loaded,
+          onclick: () => changeKey(kind, 'POST') }, `${key.exists ? 'REPLACE' : 'GENERATE'} ${noun}`),
+        key.exists ? h('button', { class: 'btn', type: 'button', disabled: state.busy,
+          onclick: () => changeKey(kind, 'DELETE') }, kind === 'agent' ? 'REVOKE KEY' : 'REVOKE') : null),
+      kind === 'agent' ? h('div', null,
+        h('p', { class: 'soft' }, 'MCP server ', h('code', null, mcpUrl), '. Use Streamable HTTP and send the key as a Bearer token.'),
+        h('button', { class: 'btn', type: 'button', onclick: () => copyValue(mcpUrl, 'MCP URL') }, 'COPY MCP URL')) : null);
   }
   async function saveAccount(event) {
     event.preventDefault();
@@ -209,7 +233,7 @@ window.CorpusAccounts = function ({ h, api, render, toast, session, navigate }) 
         field('account-new', 'NEW PASSWORD (OPTIONAL)', 'password', state.newPassword, value => { state.newPassword = value; }, { minlength: 12, maxlength: 1000, autocomplete: 'new-password' }),
         h('p', { class: 'soft' }, 'New passwords need at least 12 characters. Changing your password signs out your other sessions.'),
         notice(state.error), h('button', { class: 'btn btn-primary', type: 'submit', disabled: state.busy }, 'SAVE ACCOUNT')
-      ), renderIngestToken(), appearance, passkeys));
+      ), renderKey('agent'), renderKey('ingest'), appearance, passkeys));
   }
   function renderAdmin() {
     if (!session() || !session().user || session().user.role !== 'admin') {

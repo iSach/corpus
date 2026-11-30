@@ -28,7 +28,7 @@ Organize papers around your own projects with configurable fields. Corpus works 
 - Background PDF caching and extraction, provenance for imported papers, and near-duplicate detection.
 - An approval Inbox for automatic discoveries, with approve/dismiss, undo, topic filters, and a separate reading status.
 - Optional Claude reviews: contribution summaries and per-topic relevance for new discoveries, on your Claude subscription or an API key, paced to stay within usage limits.
-- JSON, CSV, and BibTeX export, a bounded read-only SQL console, and a Bearer-authenticated ingest API for scripts and agents.
+- JSON, CSV, and BibTeX export, a bounded read-only SQL console, and REST and MCP access for agents.
 - One FastAPI process and SQLite database. No frontend build step; external services are optional.
 - Optional daily arXiv watch in GitHub Actions; define private topic queries and send matches to the Inbox through the protected ingest API.
 - Administrator-managed invitations and private accounts, each with a separate library and PDF cache.
@@ -147,7 +147,7 @@ The recipient follows the link, sets and confirms a password of at least 12 char
 
 Members sign in with their email and password and can add their own passkeys. The sign-in page remembers the email on that browser; entering another email selects that account's passkeys. **Account** supports changing your email and password after confirming your current password. For a forgotten member password, the administrator can create a **Password reset link** in **People**, then copy it to the member. This keeps the library and revokes old sessions and passkeys when used. Disable a member to revoke access and current sessions; re-enabling them requires signing in again. Administrator recovery remains the server's `CORPUS_PASSWORD` setting.
 
-Account metadata and invitation hashes live in `$CORPUS_DATA_DIR/accounts.sqlite3`. Member libraries and PDF caches live in `$CORPUS_DATA_DIR/users/<account-id>/`. Each browser request selects its library from its server-side session. Paper IDs, SQL, exports, searches, projects, and PDF download routes operate only inside that library. The administrator manages access but has no browser route to inspect another member's library. The server operator can access files on disk. PDF and venue workers use explicit per-account settings. The existing ingest token and scheduled agent API remain scoped to the administrator library; do not share that token with members.
+Account metadata and invitation hashes live in `$CORPUS_DATA_DIR/accounts.sqlite3`. Member libraries and PDF caches live in `$CORPUS_DATA_DIR/users/<account-id>/`. Each browser request selects its library from its server-side session. Paper IDs, SQL, exports, searches, projects, and PDF download routes operate only inside that library. The administrator manages access but has no browser route to inspect another member's library. The server operator can access files on disk. PDF and venue workers use explicit per-account settings. The server-wide ingest token targets the administrator library. Members can generate their own keys in Account.
 
 Run one application process as before. Sessions and rate limits are held in memory, and restarting signs everyone out. The configured PDF quota applies separately to each account. This version is intended for a small invited group; it does not add shared libraries, public registration, billing, or email delivery tracking.
 
@@ -199,9 +199,30 @@ BibTeX exports cite the published venue as `@inproceedings` or `@article` and ke
 .venv/bin/python -m corpus.venues --all-due
 ```
 
+## Connect agents and scripts
+
+In **Account → API access**, choose **Generate key** and copy it when it appears. The key grants read and write access to that account’s library, including direct additions and deletions. Use **Replace key** to rotate it or **Revoke key** to disconnect jobs. The separate **Browser extension** token is for Inbox submissions and discovery reviews.
+
+Connect an MCP client to the **MCP server** URL shown in Account. Select **Streamable HTTP** and use the key as the Bearer credential. For Codex CLI, enter the key in the terminal when prompted:
+
+```bash
+read -r -s CORPUS_API_KEY
+export CORPUS_API_KEY
+codex mcp add corpus --url https://corpus.example/mcp --bearer-token-env-var CORPUS_API_KEY
+codex
+```
+
+Substitute your own MCP URL. Supply `CORPUS_API_KEY` in the environment each time you launch a job. For a direct API call, send the same key in the `Authorization` header:
+
+```bash
+curl -fsS -H "Authorization: Bearer $CORPUS_API_KEY" https://corpus.example/api/agent
+```
+
+`GET /api/agent` lists the operations, HTTP paths, and MCP input schemas. Use `list_topics`, `save_topic`, and `search_papers` to review a collection and update its focus. Use `suggest_papers` to submit up to 100 candidates to the Inbox and `list_inbox` with the returned `run_id` to revisit a batch. For direct additions to the approved library, resolve identifiers in batches with `resolve_catalog`, inspect duplicate matches, and pass selected metadata and topic IDs to `capture_papers` in batches of up to 50. Keep the key in your job runner’s secret store. Account settings, key management, server administration, and the SQL console use a browser session.
+
 ## API overview
 
-The browser uses these routes:
+The browser uses these routes. Account API keys can also call the library routes listed by `GET /api/agent`.
 
 - `GET /api/admin/accounts` lists account status and pending invitations for the administrator. `POST /api/admin/invitations` accepts `{ "email": "friend@example.org", "delivery": "link" | "email" }`; copied links are returned once, while emailed links are not returned. `POST /api/admin/invitations/{id}/revoke` revokes a pending link. `POST /api/admin/accounts/{id}/status` accepts `active` or `disabled` for an existing member.
 - `POST /api/invitations/inspect` and `/accept` are public, rate-limited endpoints taking an invitation `token`; acceptance also takes `password`. `POST /api/account` changes the current account email or password after `current_password` confirmation. `/api/session` returns the authenticated account's role and email. Passkey authentication endpoints accept an `email` query parameter to select an account; omitting it selects the administrator.
@@ -209,13 +230,13 @@ The browser uses these routes:
 - `GET /api/config`, `GET /api/session`, `POST /api/login`, and `POST /api/logout` handle configuration and the seven-day in-memory session cookie.
 - `GET /api/passkeys` lists registered keys; `POST /api/passkeys/register/options` and `/register/verify` register a key after password confirmation; `POST /api/passkeys/{id}/remove` removes one after password confirmation. `POST /api/passkeys/authenticate/options` and `/authenticate/verify` are the public passkey sign-in endpoints and issue the same session cookie as password login.
 - `GET /api/papers` searches the library; `GET /api/paper?id=...` returns detail, provenance, and PDF hits; `POST /api/papers` creates or updates a paper; `DELETE /api/paper?id=...` removes a paper with its artifacts, tags, project links, extracted text, and history; `POST /api/duplicates` returns near-duplicate candidates.
-- `GET /api/inbox` lists discoveries by `status` (`pending`, `later`, `approved`, or `dismissed`), `field`, `q`, `evidence`, `origin`, and `sort` (`relevance`, `newest`, or `oldest`). `POST /api/inbox/decision` takes `{ "id": ..., "action": "approve" | "dismiss" | "restore" | "return" | "defer" | "resume", "expected_modified": ..., "assessment_id": ... }`; `POST /api/inbox/undo` takes `{ "decision_id": ... }`. All require an interactive session, and the ingest token cannot make approval decisions.
+- `GET /api/inbox` lists discoveries by `status` (`pending`, `later`, `approved`, or `dismissed`), `field`, `q`, `evidence`, `origin`, `run_id`, and `sort` (`relevance`, `newest`, or `oldest`). `POST /api/inbox/decision` takes `{ "id": ..., "action": "approve" | "dismiss" | "restore" | "return" | "defer" | "resume", "expected_modified": ..., "assessment_id": ... }`; `POST /api/inbox/undo` takes `{ "decision_id": ... }`. Library API keys can list the Inbox and record or undo decisions. The ingest token is limited to submissions and evidence.
 - `POST /api/review/check` prepares a PDF before admission; `GET /api/review/text` reads one extracted page; `POST /api/review/assessments` appends a structured abstract or full-text assessment; `GET /api/review/work` returns candidates awaiting assessment or prepared checks, including checks that finish after early approval. The last three routes also accept the ingest token. Assessments are independent of library admission and personal scores.
 - `POST /api/papers/venue-check` takes `{ "id": ... }`, looks for a published version now, and returns `status` (`applied`, `none`, `rejected-before`, or `error`) and the updated paper. `POST /api/venue-proposals/{id}` takes `{ "action": "apply" | "reject" }`.
 - `POST /api/catalog/pdf?name=<file name>` takes a PDF as the raw request body (`Content-Type: application/pdf`, up to 50 MB). It returns the matched or extracted paper with an `upload` token. Pass the paper, token included, to `POST /api/capture` to add it and keep the file.
 - `POST /api/metadata` fetches metadata for a DOI, an arXiv id, or a paper page URL (conference pages and pages with `citation_*` meta tags). Page fetches go through the same SSRF, size and redirect guards as PDF downloads.
-- `GET /api/catalog/search?q=...&source=library|crossref|arxiv&mode=all|title|author&offset=0` searches saved papers or a public catalog. `POST /api/catalog/resolve` accepts `{ "identifiers": [...] }` and returns per-link metadata or errors. `POST /api/capture` takes `{ "projects": [...], "papers": [...], "query": ... }` and adds or files up to 50 selected papers per request. These routes require a browser session; the ingest token cannot use manual capture.
-- `GET /api/topics` lists topics, research descriptions, and relevance criteria; `POST /api/topics` creates or updates `{ "id": ..., "label": ..., "description": ..., "relevance_criteria": ..., "symbol": ... }`, where `symbol` is one of `triangle`, `circle`, `square`, `diamond`, `star`, `cross`, `hexagon`, `pentagon`, or empty. Both routes require a session. Descriptions and criteria are omitted from the public configuration response.
+- `GET /api/catalog/search?q=...&source=library|crossref|arxiv&mode=all|title|author&offset=0` searches saved papers or a public catalog. `POST /api/catalog/resolve` accepts `{ "identifiers": [...] }` and returns per-link metadata or errors. `POST /api/capture` takes `{ "projects": [...], "papers": [...], "query": ... }` and adds or files up to 50 selected papers per request. These routes accept a browser session or a library API key.
+- `GET /api/topics` lists topics, research descriptions, and relevance criteria; `POST /api/topics` creates or updates `{ "id": ..., "label": ..., "description": ..., "relevance_criteria": ..., "symbol": ... }`, where `symbol` is one of `triangle`, `circle`, `square`, `diamond`, `star`, `cross`, `hexagon`, `pentagon`, or empty. Both routes accept a session or a library API key. Descriptions and criteria are omitted from the public configuration response.
 - `GET`/`PUT /api/admin/services` read and change service keys and Claude settings (administrator only; keys are write-only). `POST /api/admin/accounts/{id}/ai` with `enabled` switches Claude reviews per account; `POST /api/admin/accounts/{id}/remove` forgets someone who never set up their account (revoking their last link does it too).
 - `GET /api/ai` reports the Claude review queue (backend, pacing, waiting papers, this month's usage); `POST /api/ai` takes `backfill` (review library papers too) or `resume: true` (lift a pause). `POST /api/review/ai` with `id` queues a paper for a fresh Claude review.
 - `GET /api/stats`, `POST /api/export`, and the smart-list routes support review and export workflows. `POST /api/export` takes `scope` (`query`, `all` or `selection` with `ids`), `format`, `sort` (`query`, `author`, `year`, `added`, `key`, `title`), `include` (`doi`, `eprint`, `keywords`, `scores`, `notes`, `code`, `local_paths`) and, for BibTeX, `bibtex`: `url` (`canonical`, `none`, `arxiv`, `published`, `best`), `keys` (`stored`, `short`), `venue` (`full`, `short`), `authors` (0 for all, or a maximum before “and others”), `protect` (`none`, `smart`, `all`), `accents` (`unicode`, `latex`) and `preprints` (`article`, `misc`). Omitted options keep the original output. `GET /api/export/papers`, `PUT /api/export/settings` and `POST /api/export/exclusions` back the Export page. `POST /api/artifacts/{id}/cache` queues a linked or failed PDF from the detail pane; `POST /api/artifacts/{id}/retry` is an alias that supports the same linked/failed states.

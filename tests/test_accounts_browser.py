@@ -66,6 +66,20 @@ def test_admin_invites_friend_who_sets_password_and_gets_private_library(account
         friend.once('dialog', lambda dialog: dialog.accept())
         friend.get_by_role('button',name='REVOKE',exact=True).click()
         expect(friend.get_by_role('button',name='GENERATE TOKEN',exact=True)).to_be_visible()
+        expect(friend.get_by_role('heading', name='API access')).to_be_visible()
+        expect(friend.get_by_text(account_site + '/mcp', exact=True)).to_be_visible()
+        friend.get_by_role('button', name='GENERATE KEY', exact=True).click()
+        key = friend.get_by_role('textbox', name='API key', exact=True).input_value()
+        assert key.startswith('cpa_')
+        headers = {'Authorization': 'Bearer ' + key}
+        assert friend.request.post(account_site + '/api/topics', headers=headers,
+                                   data={'id': 'from-agent', 'label': 'From agent'}).ok
+        friend.reload()
+        expect(friend.get_by_role('textbox', name='API key', exact=True)).to_have_count(0)
+        friend.once('dialog', lambda dialog: dialog.accept())
+        friend.get_by_role('button', name='REVOKE KEY', exact=True).click()
+        expect(friend.get_by_role('button', name='GENERATE KEY', exact=True)).to_be_visible()
+        assert friend.request.get(account_site + '/api/topics', headers=headers).status == 401
         expect(friend.get_by_role('heading',name='Passkeys')).to_be_visible()
         friend.get_by_label('THEME').select_option('oled')
         assert friend.locator('html').get_attribute('data-theme') == 'oled'
