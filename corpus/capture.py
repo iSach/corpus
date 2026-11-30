@@ -162,7 +162,7 @@ def install_routes(app,settings,limits):
         return await run_in_threadpool(import_pdf_sync,data,name)
 
     @app.post('/api/capture')
-    def save(body:dict):
+    def save(request:Request,body:dict):
         projects=body.get('projects')
         if not isinstance(projects,list) or not 1 <= len(projects) <= 100 or any(not isinstance(p,str) or not p for p in projects):
             raise ValueError('Choose one or more projects')
@@ -175,7 +175,8 @@ def install_routes(app,settings,limits):
             db.execute('BEGIN IMMEDIATE')
             for project in projects:
                 if not db.execute('SELECT 1 FROM fields WHERE id=?',(project,)).fetchone(): raise ValueError('Unknown project: '+project)
-            run=add_run(db,'manual-capture',query,len(papers))
+            agent = 'library-agent-capture' if request.state.agent_kind == 'library' else 'manual-capture'
+            run=add_run(db,agent,query,len(papers))
             results=[]
             for index,metadata in enumerate(papers):
                 db.execute('SAVEPOINT capture_item')

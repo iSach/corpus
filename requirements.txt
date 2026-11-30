@@ -4,3 +4,5 @@ pypdf==6.18.0
 markdown-it-py==4.2.0
 webauthn==3.0.1
 anthropic==2.11.0
+httpx==0.28.1
+mcp==1.30.0

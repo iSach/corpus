@@ -1,5 +1,6 @@
 """Invite lifecycle, administrator boundaries, and private-library isolation."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 from urllib.parse import urlsplit, parse_qs
 import time
 
@@ -477,3 +478,110 @@ def test_claude_is_switched_per_account(site):
     assert admin.post('/api/admin/accounts/owner/ai', json={'enabled': False}).status_code == 200
     assert ai_review.backend(settings) is None
     assert member.post('/api/admin/accounts/owner/ai', json={'enabled': True}).status_code == 403
+
+
+def test_library_api_key_uses_its_own_account_and_can_be_rotated(site):
+    app, admin, _ = site
+    member, user = join(app, invitation(admin))
+    assert member.get('/api/account/api-key').json() == {'exists': False, 'created': None}
+    secret = member.post('/api/account/api-key').json()['token']
+    headers = {'Authorization': f'Bearer {secret}'}
+    assert 'token' not in member.get('/api/account/api-key').json()
+    with app.state.accounts.registry() as db:
+        stored = db.execute('SELECT token_hash FROM library_api_keys WHERE user_id=?', (user['id'],)).fetchone()[0]
+        assert stored == hashlib.sha256(secret.encode()).hexdigest()
+
+    # The bearer key chooses the library even when an owner cookie is present.
+    topic = {'id': 'member-topic', 'label': 'Member topic', 'description': 'Private brief'}
+    assert admin.post('/api/topics', headers=headers, json=topic).json()['topic']['id'] == topic['id']
+    assert any(t['id'] == topic['id'] for t in admin.get('/api/topics', headers=headers).json()['topics'])
+    assert all(t['id'] != topic['id'] for t in admin.get('/api/topics').json()['topics'])
+    assert admin.get('/api/admin/accounts', headers=headers).status_code == 403
+    assert admin.post('/api/account/api-key', headers=headers).status_code == 403
+    assert admin.post('/api/sql', headers=headers, json={'sql': 'SELECT 1'}).status_code == 403
+    assert admin.post('/api/smart-lists', headers=headers, json={'name': 'SQL', 'kind': 'sql', 'query': 'SELECT 1'}).status_code == 403
+
+    ingest = member.post('/api/account/ingest-token').json()['token']
+    assert admin.get('/api/topics', headers={'Authorization': f'Bearer {ingest}'}).status_code == 401
+    assert member.post('/api/account/api-key').json()['token'] != secret
+    assert admin.get('/api/topics', headers=headers).status_code == 401
+    latest = member.post('/api/account/api-key').json()['token']
+    latest_headers = {'Authorization': f'Bearer {latest}'}
+    assert member.get('/api/topics', headers=latest_headers).status_code == 200
+    assert member.delete('/api/account/api-key').json()['exists'] is False
+    assert member.get('/api/topics', headers=latest_headers).status_code == 401
+    active_key = member.post('/api/account/api-key').json()['token']
+    assert admin.post(f"/api/admin/accounts/{user['id']}/status", json={'status': 'disabled'}).status_code == 200
+    assert member.get('/api/topics', headers={'Authorization': f'Bearer {active_key}'}).status_code == 401
+
+
+def test_mcp_library_workflow(site, monkeypatch):
+    app, admin, settings = site
+    key = admin.post('/api/account/api-key').json()['token']
+    agent = TestClient(app, base_url=ORIGIN, headers={
+        'Accept': 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-11-25',
+        'Authorization': f'Bearer {key}',
+    })
+
+    def rpc(method, params):
+        return agent.post('/mcp', json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+
+    def call(name, **arguments):
+        response = rpc('tools/call', {'name': name, 'arguments': arguments})
+        assert response.status_code == 200, response.text
+        result = response.json()['result']
+        assert not result['isError'], result['content']
+        return result['structuredContent']
+
+    assert admin.post('/mcp', json={}).status_code == 401
+    assert agent.post('/mcp', headers={'Origin': 'https://elsewhere.example'}, json={}).status_code == 403
+    init = rpc('initialize', {
+        'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'},
+    }).json()['result']
+    assert init['serverInfo']['name'] == 'Corpus'
+    names = {tool['name'] for tool in rpc('tools/list', {}).json()['result']['tools']}
+    discovery = agent.get('/api/agent').json()
+    assert names == set(discovery['actions'])
+    assert all('/api/admin' not in item['path'] for item in discovery['actions'].values())
+
+    call('save_topic', body={'id': 'calibration', 'label': 'Calibration', 'description': 'Calibration under shift'})
+    edited = call('save_topic', body={'id': 'calibration', 'relevance_criteria': 'Compare held-out error'})['topic']
+    assert edited['description'] == 'Calibration under shift'
+    assert edited['relevance_criteria'] == 'Compare held-out error'
+
+    draft = {'title': 'Calibration benchmarks under covariate shift', 'authors': ['A. Researcher'],
+             'abstract': 'We evaluate calibration benchmarks under covariate shift.', 'field': 'calibration',
+             'artifacts': [{'kind': 'pdf', 'url': 'https://files.example/paper.pdf'}]}
+    run = call('suggest_papers', body={'papers': [draft], 'query': 'calibration under shift'})
+    paper_id = run['results'][0]['id']
+    assert run['queued'] == 1
+    assert call('search_papers', q='topic:calibration')['total'] == 0
+    pending = call('list_inbox', field='calibration', run_id=run['run_id'])
+    assert [p['id'] for p in pending['papers']] == [paper_id]
+    assert call('list_inbox', run_id=run['run_id'] + 1)['total'] == 0
+
+    assessment = call('save_assessment', body={
+        'id': paper_id, 'expected_assessment_id': None, 'stage': 'abstract', 'priority': 'medium',
+        'role': 'evaluation', 'confidence': 'moderate', 'explanation': 'The abstract compares calibration under shift.',
+    })['assessment']
+    assert assessment['assessor'] == 'library-agent'
+    call('decide_inbox', body={'id': paper_id, 'action': 'approve', 'assessment_id': assessment['id']})
+    assert call('search_papers', facets={'field': ['calibration']})['total'] == 1
+    paper = call('get_paper', id=paper_id)
+    artifact = paper['artifacts'][0]
+    fixture = pdf_bytes()
+    monkeypatch.setattr(sources, 'safe_download', lambda url, max_bytes: fixture)
+    with connection(settings, True) as db:
+        row = dict(db.execute('SELECT * FROM artifacts WHERE id=?', (artifact['id'],)).fetchone())
+    jobs.fetch_one(settings, row)
+    assert 'posterior collapse' in call('read_pdf_page', id=artifact['id'])['text'].lower()
+
+    imports = call('capture_papers', body={'projects': ['calibration'], 'papers': [
+        {'title': 'Measuring quantile calibration with bootstrap resampling', 'authors': ['B. Researcher']},
+    ]})
+    assert imports['added'] == 1
+    assert call('search_papers', q='topic:calibration')['total'] == 2
+    assert call('export_papers', body={'format': 'bibtex', 'scope': 'all'})['count'] == 2
+    admin.delete('/api/account/api-key')
+    assert rpc('tools/list', {}).status_code == 401

@@ -1,8 +1,8 @@
 """Invite-only accounts and request-scoped, physically separate libraries.
 
 The account registry is outside every library's SQL console. A request's library
-is selected solely from its server-side session (or an authentication ceremony),
-never from a library path or an account ID supplied by a client.
+is selected from a server-side session, an account key, or an authentication
+ceremony. Clients cannot choose a library path or account ID.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,7 +32,10 @@ from .db import connection, initialize
 from .service_config import ServiceConfig, KEYS as SERVICE_KEYS
 
 INVITE_TTL = 72 * 3600
-INGEST_PREFIX = 'cps_'
+ACCOUNT_KEYS = {
+    'ingest': ('ingest_tokens', 'cps_'),
+    'library': ('library_api_keys', 'cpa_'),
+}
 
 
 def email_address(value):
@@ -103,6 +106,10 @@ class Accounts:
                     user_id TEXT PRIMARY KEY REFERENCES users(id),
                     token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS library_api_keys (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id),
+                    token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL
+                );
             ''')
             if 'ai' not in [row[1] for row in db.execute('PRAGMA table_info(users)')]:
                 # Claude reviews: on for the administrator, off for members until enabled.
@@ -128,36 +135,36 @@ class Accounts:
                              (user_id or self.user_id.get(),)).fetchone()
         return dict(row) if row else None
 
-    @staticmethod
-    def _hash_ingest_token(token):
-        return hashlib.sha256(token.encode()).hexdigest()
-
-    def ingest_token_user(self, header):
-        """Account ID owning a personal ingest Bearer token, or None."""
-        if not isinstance(header, str) or not header.startswith('Bearer ' + INGEST_PREFIX):
+    def key_user(self, header, kind):
+        table, prefix = ACCOUNT_KEYS[kind]
+        if not header.startswith('Bearer ' + prefix):
             return None
-        digest = self._hash_ingest_token(header[7:].strip())
+        digest = hashlib.sha256(header[7:].strip().encode()).hexdigest()
         with self.registry() as db:
-            row = db.execute('''SELECT u.id FROM ingest_tokens t JOIN users u ON u.id=t.user_id
+            row = db.execute(f'''SELECT u.id FROM {table} t JOIN users u ON u.id=t.user_id
                 WHERE t.token_hash=? AND u.status='active' ''', (digest,)).fetchone()
         return row['id'] if row else None
 
-    def ingest_token_info(self, user_id):
+    def key_info(self, user_id, kind):
+        table, _ = ACCOUNT_KEYS[kind]
         with self.registry() as db:
-            row = db.execute('SELECT created FROM ingest_tokens WHERE user_id=?', (user_id,)).fetchone()
+            row = db.execute(f'SELECT created FROM {table} WHERE user_id=?', (user_id,)).fetchone()
         return {'exists': bool(row), 'created': row['created'] if row else None}
 
-    def create_ingest_token(self, user_id):
-        """Replace the account's personal token; the plaintext is returned once."""
-        token = INGEST_PREFIX + secrets.token_urlsafe(32)
+    def create_key(self, user_id, kind):
+        table, prefix = ACCOUNT_KEYS[kind]
+        key = prefix + secrets.token_urlsafe(32)
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        created = time.time()
         with self.registry() as db:
-            db.execute('INSERT OR REPLACE INTO ingest_tokens VALUES(?,?,?)',
-                       (user_id, self._hash_ingest_token(token), time.time()))
-        return token
+            db.execute(f'INSERT OR REPLACE INTO {table} VALUES(?,?,?)', (user_id, digest, created))
+        return {'token': key, 'exists': True, 'created': created}
 
-    def revoke_ingest_token(self, user_id):
+    def revoke_key(self, user_id, kind):
+        table, _ = ACCOUNT_KEYS[kind]
         with self.registry() as db:
-            db.execute('DELETE FROM ingest_tokens WHERE user_id=?', (user_id,))
+            db.execute(f'DELETE FROM {table} WHERE user_id=?', (user_id,))
+        return {'exists': False, 'created': None}
 
     def by_email(self, email):
         # The existing owner can continue using password-only sign-in.
@@ -218,7 +225,7 @@ class Accounts:
         live = db.execute('SELECT 1 FROM invitations WHERE user_id=? AND used IS NULL AND revoked=0 AND expires>?', (user_id, time.time())).fetchone()
         if not user or user['status'] != 'invited' or live:
             return False
-        for table in ('invitations', 'ingest_tokens'):
+        for table in ('invitations', 'ingest_tokens', 'library_api_keys'):
             db.execute('DELETE FROM '+table+' WHERE user_id=?', (user_id,))
         db.execute('DELETE FROM users WHERE id=?', (user_id,))
         return True
@@ -526,25 +533,27 @@ def install_routes(app, accounts, limits, hash_password, start_workers):
         return accounts.issue_session(user['id'])
 
 
-    @app.get('/api/account/ingest-token')
-    def ingest_token_status(request:Request):
-        user = accounts.session_user(request)
-        if not user:
-            raise HTTPException(401, 'Sign in to Corpus')
-        return accounts.ingest_token_info(user['id'])
+    install_key_routes(app, accounts, limited, '/api/account/ingest-token', 'ingest')
+    install_key_routes(app, accounts, limited, '/api/account/api-key', 'library')
 
-    @app.post('/api/account/ingest-token')
-    def ingest_token_create(request:Request):
-        user = accounts.session_user(request)
-        if not user:
-            raise HTTPException(401, 'Sign in to Corpus')
-        limited(request, 'ingest-token', 20)
-        return {'token': accounts.create_ingest_token(user['id']), **accounts.ingest_token_info(user['id'])}
 
-    @app.delete('/api/account/ingest-token')
-    def ingest_token_revoke(request:Request):
+def install_key_routes(app, accounts, limited, path, kind):
+    def session_id(request):
         user = accounts.session_user(request)
         if not user:
             raise HTTPException(401, 'Sign in to Corpus')
-        accounts.revoke_ingest_token(user['id'])
-        return {'exists': False, 'created': None}
+        return user['id']
+
+    @app.get(path, name=f'{kind}_key_status')
+    def status(request: Request):
+        return accounts.key_info(session_id(request), kind)
+
+    @app.post(path, name=f'{kind}_key_create')
+    def create(request: Request):
+        user_id = session_id(request)
+        limited(request, kind + '-key', 20)
+        return accounts.create_key(user_id, kind)
+
+    @app.delete(path, name=f'{kind}_key_revoke')
+    def revoke(request: Request):
+        return accounts.revoke_key(session_id(request), kind)

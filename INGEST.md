@@ -1,8 +1,8 @@
 # Ingest API
 
-`POST /api/ingest` accepts a batch of proposed papers from an LLM agent. It requires the Bearer token in `data/ingest-token`, or the value of `CORPUS_INGEST_TOKEN` when that variable is configured. The endpoint is rate-limited to 20 batches per minute, accepts 1–100 papers per batch, and rejects request bodies over 2 MiB.
+`POST /api/ingest` accepts a batch of proposed papers from an LLM agent. It accepts a personal ingest token or a library API key from Account. For owner-only automation, use the server token in `data/ingest-token` or the configured `CORPUS_INGEST_TOKEN`. The endpoint is rate-limited to 20 batches per minute, accepts 1–100 papers per batch, and rejects request bodies over 2 MiB.
 
-Valid proposals wait in the owner's approval Inbox. Ingest does not add them to library search or exports. PDFs can be prepared before approval for a requested full-text check. The ingest token cannot approve papers, including when a submitted object contains an `admission` or review-state override.
+Valid proposals wait in the connected account’s approval Inbox. Ingest does not add them to library search or exports. PDFs can be prepared before approval for a requested full-text check. The ingest token cannot approve papers, including when a submitted object contains an `admission` or review-state override.
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:8000/api/ingest \
@@ -117,4 +117,4 @@ These endpoints append evidence only. They cannot approve, dismiss, change paper
 - `POST /api/artifacts/{id}/cache` queues a linked or failed PDF for caching.
 - `POST /api/artifacts/{id}/retry` is an alias that queues a linked or failed PDF as well.
 
-All routes except the public sign-in/configuration endpoints and the explicitly listed agent routes require the browser session cookie. Agents use `/api/ingest` for proposals and `/api/review/work`, `/api/review/text`, and `/api/review/assessments` for source-grounded assessments. Passkeys apply to interactive browser sign-in and do not replace the ingest Bearer token.
+A library API key also enables broader library access over REST and MCP. See [Connect agents and scripts](README.md#connect-agents-and-scripts). Discovery agents can use `/api/ingest` for proposals and `/api/review/work`, `/api/review/text`, and `/api/review/assessments` for source-grounded assessments. Passkeys apply to interactive browser sign-in and do not replace the ingest Bearer token.

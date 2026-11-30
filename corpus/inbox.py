@@ -24,7 +24,7 @@ def mark_seen(db):
     return counts(db)
 
 
-def listing(db, query='', field='', status='pending', sort='relevance', limit=50, offset=0, evidence='', origin=''):
+def listing(db, query='', field='', status='pending', sort='relevance', limit=50, offset=0, evidence='', origin='', run_id=None):
     if status not in ('pending','approved','dismissed','later') or sort not in ('relevance','newest','oldest'):
         raise ValueError('Invalid inbox view')
     if evidence not in ('','unassessed','abstract','full_text','ready','unavailable') or origin not in ('','existing','discovery'):
@@ -41,6 +41,9 @@ def listing(db, query='', field='', status='pending', sort='relevance', limit=50
     if origin:
         where += ' AND p.inbox_origin=?'
         params.append(origin)
+    if run_id is not None:
+        where += ' AND p.ingest_run_id=?'
+        params.append(run_id)
     if evidence=='unassessed':
         where += " AND (a.id IS NULL OR a.assessor='not-assessed')"
     elif evidence in ('abstract','full_text'):
@@ -153,9 +156,9 @@ def stage_agent(db, agent):
 
 def install_routes(app, settings):
     @app.get('/api/inbox')
-    def inbox(q:str='', field:str='', status:str='pending', sort:str='relevance', limit:int=50, offset:int=0, evidence:str='', origin:str=''):
+    def inbox(q:str='', field:str='', status:str='pending', sort:str='relevance', limit:int=50, offset:int=0, evidence:str='', origin:str='', run_id:int|None=None):
         with connection(settings,True) as db:
-            return listing(db,q,field,status,sort,limit,offset,evidence,origin)
+            return listing(db,q,field,status,sort,limit,offset,evidence,origin,run_id)
 
     @app.post('/api/inbox/seen')
     def seen():

@@ -251,7 +251,8 @@ def install_routes(app, settings):
             raise ValueError('Include expected_assessment_id from the displayed assessment or review work item')
         with connection(settings) as db:
             db.execute('BEGIN IMMEDIATE')
-            return {'assessment':save_assessment(db,body.get('id'),body,'discovery-agent' if request.headers.get('authorization') else 'owner')}
+            assessor = {None: 'owner', 'ingest': 'discovery-agent', 'library': 'library-agent'}
+            return {'assessment':save_assessment(db,body.get('id'),body,assessor[request.state.agent_kind])}
 
     @app.get('/api/review/text')
     def full_text(id:str,page:int=1):
