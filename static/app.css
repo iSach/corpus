@@ -168,6 +168,44 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .slider-row input::-moz-range-thumb { width: 7px; height: 7px; border: 0; border-radius: 0; background: var(--accent); }
 .slider-value { width: 14px; text-align: right; color: var(--muted); }
 .facet-clear { margin: 5px 8px; padding: 2px 5px; }
+/* Library sharing */
+.sharing-nav .facet-title { display: flex; align-items: center; gap: 5px; }
+.sharing-nav a { display: block; padding: 5px 3px; overflow-wrap: anywhere; }
+.sharing-nav a[aria-current="page"] { color: var(--accent-dark); font-weight: 600; }
+.sharing-nav-mobile, .shared-return { display: none; }
+.shared-library-heading {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line);
+}
+.shared-library-heading h1 { margin: 0; overflow-wrap: anywhere; font: 600 21px/1.2 var(--display); }
+.shared-library-heading > .soft { margin-left: auto; font: 11px var(--mono); white-space: nowrap; }
+.shared-project-select { width: auto; max-width: 46%; margin: 3px 7px; font: 11px var(--mono); }
+.shared-paper-row { justify-content: space-between; gap: 12px; padding: 5px 9px; color: var(--ink); text-decoration: none; }
+.shared-paper-row > div:first-child { min-width: 0; }
+.shared-paper-row .title-text, .shared-paper-row .authors { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shared-paper-row[aria-current="page"] { background: var(--accent-soft); box-shadow: inset 2px 0 var(--accent); }
+.shared-paper-venue { flex: 0 0 24%; text-align: right; overflow-wrap: anywhere; color: var(--muted); font: 10px var(--mono); }
+.shared-footer { justify-content: center; }
+.shared-project-labels { flex-wrap: wrap; justify-content: start; }
+.sharing-dialog {
+  box-sizing: border-box; width: min(440px, calc(100vw - 24px)); max-height: calc(100dvh - 24px);
+  padding: 14px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink);
+  overflow: auto; box-shadow: 0 12px 40px rgb(0 0 0 / 28%);
+}
+.sharing-dialog::backdrop { background: rgb(0 0 0 / 48%); }
+.sharing-heading, .sharing-sent-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sharing-heading h2, .sharing-sent h3 { margin: 0; font: 600 22px/1.2 var(--display); }
+.sharing-fields { display: grid; gap: 7px; margin: 12px 0 0; border: 0; padding: 0; min-width: 0; }
+.sharing-fields legend { margin-bottom: 7px; padding: 0; font-weight: 600; }
+.sharing-fields p { margin: 0; }
+.sharing-scopes, .sharing-actions { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.sharing-choice { display: flex; align-items: baseline; gap: 5px; cursor: pointer; overflow-wrap: anywhere; }
+.sharing-choice input { flex: none; margin: 0; accent-color: var(--accent); }
+.sharing-projects { display: grid; gap: 4px; max-height: 175px; padding: 6px; border: 1px solid var(--line); overflow: auto; }
+.sharing-confirm { display: grid; gap: 5px; }
+#share-revoke { justify-self: start; }
+.sharing-sent { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+.sharing-sent h3 { font-size: 18px; }
+.sharing-sent-row { padding-top: 6px; overflow-wrap: anywhere; }
 .table-region { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .table-scroll { flex: 1; overflow: auto; min-height: 0; }
 .paper-table { min-width: 880px; }
@@ -619,6 +657,12 @@ body.pdf-drop-active::after { content: 'DROP PDFS TO IMPORT'; position: fixed; i
   .library-layout, .library-layout.no-facets, .library-layout.no-detail, .library-layout.no-facets.no-detail { grid-template-columns: minmax(0, 1fr); }
   .facet-rail { display: none; }
   .library-layout .detail-pane { display: none; }
+  .sharing-nav-mobile { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; }
+  .sharing-nav-mobile .facet-title { margin: 0; }
+  .shared-layout.shared-paper-open { grid-template-rows: auto minmax(0, 1fr); }
+  .shared-paper-open .shared-return { display: block; margin: 5px 8px; justify-self: start; }
+  .shared-paper-open .shared-list { display: none; }
+  .shared-layout.shared-paper-open .shared-detail { display: block; border-left: 0; }
   .query-result { display: none; }
   .entry-form { max-width: none; border-right: 0; }
   .entry-rail { display: none; }

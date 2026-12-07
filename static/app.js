@@ -151,6 +151,9 @@
 
   const accounts = window.CorpusAccounts({ h, api, render, toast, session: () => state.session, navigate: (...args) => navigate(...args) });
   const claude = window.CorpusClaude({ h, api, render, toast, session: () => state.session, config: () => state.config });
+  const sharing = window.CorpusSharing({ h, api, render, toast, fields: () => state.config.fields, topicIcon, authorsToText,
+    openView: (owner, paperId) => navigate('shared', paperId, false, owner),
+    viewUrl: (owner, paperId) => routeUrl('shared', paperId, owner) });
 
   function h(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -264,42 +267,47 @@
     let screen = url.searchParams.get('screen') || '';
     if (!screen) {
       const segment = path.split('/').filter(Boolean)[0];
-      screen = ['stats', 'add', 'export', 'library', 'topics', 'passkeys', 'inbox', 'admin', 'account', 'claude'].includes(segment) ? segment : 'library';
+      screen = segment || 'library';
     }
     if (screen === 'paper') screen = 'library';
     if (screen === 'passkeys') screen = 'account';
-    if (!['library', 'stats', 'add', 'export', 'topics', 'passkeys', 'inbox', 'admin', 'account', 'claude'].includes(screen)) screen = 'library';
+    if (!['library', 'shared', 'stats', 'add', 'export', 'topics', 'inbox', 'admin', 'account', 'claude'].includes(screen)) screen = 'library';
     return { screen, paperId: url.searchParams.get('paper') || url.searchParams.get('id') || null,
+      sharedOwner: screen === 'shared' ? url.searchParams.get('owner') : null,
       captureUrl: screen === 'add' ? url.searchParams.get('url') : null,
       captureTitle: screen === 'add' ? url.searchParams.get('title') : null };
   }
 
-  function routeUrl(screen, paperId) {
+  function routeUrl(screen, paperId, sharedOwner) {
     const params = new URLSearchParams();
     if (screen !== 'library') params.set('screen', screen);
     if (paperId) params.set(screen === 'add' ? 'id' : 'paper', paperId);
+    if (sharedOwner) params.set('owner', sharedOwner);
     const query = params.toString();
     return `${window.location.pathname.replace(/\/[^/]*$/, '/') || '/'}${query ? `?${query}` : ''}`;
   }
 
-  function navigate(screen, paperId = null, replace = false) {
-    const url = routeUrl(screen, paperId);
-    window.history[replace ? 'replaceState' : 'pushState']({ screen, paperId }, '', url);
-    activateRoute({ screen, paperId });
+  function navigate(screen, paperId = null, replace = false, sharedOwner = null) {
+    const route = { screen, paperId, sharedOwner };
+    window.history[replace ? 'replaceState' : 'pushState'](route, '', routeUrl(screen, paperId, sharedOwner));
+    activateRoute(route);
   }
 
   function activateRoute(route) {
     if (route.screen !== 'add' || route.paperId) capture.cancel();
+    if (route.screen !== 'shared') sharing.leave();
     state.screen = route.screen;
     state.routePaperId = route.paperId;
     state.formError = '';
     if (route.screen === 'library') {
+      sharing.refresh().catch(() => {});
       if (route.paperId) {
         state.selectedId = route.paperId;
         loadPaper(route.paperId);
       }
       if (!state.papers.length && state.session && !state.booting) loadPapers();
-    } else if (route.screen === 'stats') loadStats();
+    } else if (route.screen === 'shared') sharing.activate(route.sharedOwner, route.paperId);
+    else if (route.screen === 'stats') loadStats();
     else if (route.screen === 'add') { if (!route.paperId) capture.activate(route); loadForm(route.paperId); }
     else if (route.screen === 'export') loadExportPage();
     else if (route.screen === 'topics') loadTopics();
@@ -1369,6 +1377,7 @@
       h('span', { class: 'query-result' }, state.loadingPapers ? 'loading…' : `${state.total} / ${state.libraryTotal || state.total} rows${state.elapsed == null ? '' : ` · ${state.elapsed} ms`}`)
     );
     return h('div', { class: 'query-toolbar' }, query,
+      h('button', { id: 'share-library-button', class: 'toolbar-button', type: 'button', onclick: sharing.manage }, 'Share'),
       h('button', { class: 'toolbar-button', type: 'button', onclick: () => { state.showConsole = !state.showConsole; render(); } }, 'SQL'),
       h('button', { class: 'toolbar-button', type: 'button', onclick: () => setView(state.view + 1) }, `VIEW: ${VIEW_NAMES[state.view]}`),
       h('button', { class: 'toolbar-button', type: 'button', onclick: () => { state.showFacets = !state.showFacets; render(); }, ariaLabel: 'Toggle facet rail' }, state.showFacets ? 'FACETS' : 'NO FACETS')
@@ -1405,6 +1414,8 @@
     return raw.map(item => typeof item === 'object' && item !== null ? { value: item.value == null ? item.label : item.value, count: item.count } : { value: item, count: null }).filter(item => item.value != null);
   }
   function renderFacets() {
+    const shared = sharing.navigation();
+    if (!state.showFacets) return h('aside', { class: 'facet-rail' }, shared);
     const sections = [
       ['field', 'TOPICS'], ['state', 'STATUS'], ['has', 'ARTIFACTS'], ['venue_class', 'VENUE'], ['year', 'YEAR']
     ].map(([key, title]) => {
@@ -1430,7 +1441,7 @@
       const value = state.floors[key] == null ? 0 : state.floors[key];
       return h('div', { class: 'slider-row' }, h('label', { for: `floor-${key}` }, key), h('input', { id: `floor-${key}`, type: 'range', min: 0, max: 10, step: 1, value, style: { background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${value * 10}%, var(--neutral-300) ${value * 10}%, var(--neutral-300) 100%)` }, ariaLabel: `${key} score floor`, oninput: event => { state.floors[key] = Number(event.target.value) || null; event.target.style.background = `linear-gradient(to right, var(--accent) 0%, var(--accent) ${Number(event.target.value) * 10}%, var(--neutral-300) ${Number(event.target.value) * 10}%, var(--neutral-300) 100%)`; }, onchange: () => { state.offset = 0; loadPapers(); } }), h('span', { class: 'slider-value' }, value || '—'));
     }));
-    return h('aside', { class: 'facet-rail' }, ...sections, floorSection, h('button', { class: 'btn facet-clear', type: 'button', onclick: clearFacets }, 'CLEAR FACETS'));
+    return h('aside', { class: 'facet-rail' }, shared, ...sections, floorSection, h('button', { class: 'btn facet-clear', type: 'button', onclick: clearFacets }, 'CLEAR FACETS'));
   }
 
   function scoreCell(value, withBars) {
@@ -1572,9 +1583,10 @@
 
   function renderLibrary() {
     const classes = ['library-layout'];
-    if (!state.showFacets) classes.push('no-facets');
+    const showRail = state.showFacets || sharing.hasReceived();
+    if (!showRail) classes.push('no-facets');
     if (!state.showDetail) classes.push('no-detail');
-    return h('div', { class: 'screen' }, renderQueryBar(), renderSql(), state.queryError ? h('div', { class: 'notice' }, state.queryError) : null, h('div', { class: classes.join(' ') }, state.showFacets ? renderFacets() : null, renderTable(), renderDetail()));
+    return h('div', { class: 'screen' }, renderQueryBar(), sharing.navigation(true), renderSql(), state.queryError ? h('div', { class: 'notice' }, state.queryError) : null, h('div', { class: classes.join(' ') }, showRail ? renderFacets() : null, renderTable(), renderDetail()));
   }
 
   function renderAssessmentForm(paper) {
@@ -2127,6 +2139,7 @@
   }
 
   function renderScreen() {
+    if (state.screen === 'shared') return sharing.renderView();
     if (state.screen === 'admin') return accounts.renderAdmin();
     if (state.screen === 'account') return accounts.renderAccount(renderThemeSelector(), renderPasskeys());
     if (state.screen === 'stats') return renderStats();
@@ -2181,6 +2194,7 @@
     try {
       await api('/api/logout', { method: 'POST' });
       state.session = { authenticated: false };
+      sharing.reset();
       state.papers = []; state.selectedDetail = null; state.selectedId = null;
       state.stats = null; state.topics = []; state.smartLists = [];
       state.form = null; state.sql.result = null; state.export.preview = '';
@@ -2201,6 +2215,7 @@
     if (row) row.focus();
   }
   function globalKeydown(event) {
+    if (sharing.isManaging() || event.target.closest?.('#share-library-button, .sharing-nav')) return;
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); state.palette = !state.palette; state.paletteFilter = ''; state.paletteIndex = 0; render(); return; }
     if (state.palette) return;
     const target = event.target;
@@ -2238,6 +2253,7 @@
       render();
       if (state.config.auth_required && !state.session.authenticated) { tryDefaultPasskey(); return; }
       loadSmartLists();
+      if (route.screen === 'shared') sharing.refresh().catch(() => {});
       // The header's ingest summary is useful on every screen, including the
       // initial library route, so fetch its shared source immediately.
       loadStats();

@@ -31,7 +31,7 @@ Organize papers around your own projects with configurable fields. Corpus works 
 - JSON, CSV, and BibTeX export, a bounded read-only SQL console, and REST and MCP access for agents.
 - One FastAPI process and SQLite database. No frontend build step; external services are optional.
 - Optional daily arXiv watch in GitHub Actions; define private topic queries and send matches to the Inbox through the protected ingest API.
-- Administrator-managed invitations and private accounts, each with a separate library and PDF cache.
+- Administrator-managed invitations and private accounts, each with a separate library and PDF cache. Share projects or your entire library with another member for read-only browsing.
 - Native passkey sign-in, including iCloud Keychain, with automatic sign-in attempts after registration and a password fallback.
 
 Corpus is released under the [MIT License](LICENSE). The bundled fonts retain their respective SIL Open Font License notices in `static/fonts/`.
@@ -147,9 +147,13 @@ The recipient follows the link, sets and confirms a password of at least 12 char
 
 Members sign in with their email and password and can add their own passkeys. The sign-in page remembers the email on that browser; entering another email selects that account's passkeys. **Account** supports changing your email and password after confirming your current password. For a forgotten member password, the administrator can create a **Password reset link** in **People**, then copy it to the member. This keeps the library and revokes old sessions and passkeys when used. Disable a member to revoke access and current sessions; re-enabling them requires signing in again. Administrator recovery remains the server's `CORPUS_PASSWORD` setting.
 
-Account metadata and invitation hashes live in `$CORPUS_DATA_DIR/accounts.sqlite3`. Member libraries and PDF caches live in `$CORPUS_DATA_DIR/users/<account-id>/`. Each browser request selects its library from its server-side session. Paper IDs, SQL, exports, searches, projects, and PDF download routes operate only inside that library. The administrator manages access but has no browser route to inspect another member's library. The server operator can access files on disk. PDF and venue workers use explicit per-account settings. The server-wide ingest token targets the administrator library. Members can generate their own keys in Account.
+Account metadata, invitation hashes, and sharing grants live in `$CORPUS_DATA_DIR/accounts.sqlite3`. Member libraries and PDF caches live in `$CORPUS_DATA_DIR/users/<account-id>/`. Your signed-in session selects your own library for editing, SQL, exports, and PDF downloads. Shared library access requires an explicit grant from its owner. The server operator can access files on disk. PDF and venue workers use explicit per-account settings. The server-wide ingest token targets the administrator library. Members can generate their own keys in Account.
 
-Run one application process as before. Sessions and rate limits are held in memory, and restarting signs everyone out. The configured PDF quota applies separately to each account. This version is intended for a small invited group; it does not add shared libraries, public registration, billing, or email delivery tracking.
+Run one application process as before. Sessions and rate limits are held in memory, and restarting signs everyone out. The configured PDF quota applies separately to each account. Corpus is intended for a small invited group.
+
+### Share a library
+
+Open **Library → Share** and enter the email your friend uses to sign in. Choose **Selected projects** or **Entire library**, which includes **Unfiled** and projects you create later. Your friend opens the library under **Shared with me** in their Library sidebar. They can search titles, authors, abstracts, or paper identifiers, browse the shared projects, and follow source links. Approved papers appear as you add them. Private project memberships, notes, ratings, reading status, tags, Inbox items, and uploaded files stay private. Use **Edit** in the same dialog to change the selection or remove access.
 
 ## Passkey sign-in
 

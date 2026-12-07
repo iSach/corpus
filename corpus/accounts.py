@@ -110,6 +110,14 @@ class Accounts:
                     user_id TEXT PRIMARY KEY REFERENCES users(id),
                     token_hash TEXT NOT NULL UNIQUE, created REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS library_shares (
+                    owner_id TEXT NOT NULL REFERENCES users(id),
+                    recipient_id TEXT NOT NULL REFERENCES users(id),
+                    projects TEXT,
+                    PRIMARY KEY(owner_id, recipient_id),
+                    CHECK(owner_id <> recipient_id)
+                );
+                CREATE INDEX IF NOT EXISTS library_shares_recipient ON library_shares(recipient_id);
             ''')
             if 'ai' not in [row[1] for row in db.execute('PRAGMA table_info(users)')]:
                 # Claude reviews: on for the administrator, off for members until enabled.
