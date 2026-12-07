@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from .config import Settings, ROOT
 from .accounts import Accounts, install_routes as install_account_routes
+from .sharing import install_routes as install_sharing_routes
 from .agent import MCP_PATH, install_mcp, library_route
 from .db import connection, initialize, validate_paper, find_duplicate, duplicate_candidates, add_run, write_paper, get_paper, search, readonly_sql
 from .query import QueryError, compile_query
@@ -257,6 +258,7 @@ def create_app(settings=None):
         if not selected or selected['status']!='active': raise HTTPException(401,'Incorrect password')
         return issue_session(selected['id'])
     install_account_routes(app,accounts,limits,hash_password,start_workers)
+    install_sharing_routes(app, accounts, limits)
     install_passkey_routes(app,passkeys,limits,check_password,issue_session)
     install_inbox_routes(app,settings)
     install_review_routes(app,settings)

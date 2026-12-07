@@ -96,6 +96,93 @@ def test_admin_invites_friend_who_sets_password_and_gets_private_library(account
         expect(friend.get_by_role('alert')).to_contain_text('invalid, expired, or already used')
 
 
+
+
+def test_sharing_dialog_and_read_only_library_work_on_desktop_and_mobile(account_site, browser):
+    with open_page(browser) as owner, open_page(browser) as friend:
+        owner.goto(account_site)
+        owner.locator('#password').fill(PASSWORD)
+        owner.get_by_role('button', name='ENTER', exact=True).click()
+        expect(owner.get_by_role('button', name='Share', exact=True)).to_be_visible()
+
+        invite = owner.request.post(account_site + '/api/admin/invitations',
+                                    data={'email': 'friend@example.org', 'delivery': 'link'}).json()
+        friend.goto(invite['url'])
+        friend.get_by_label('PASSWORD', exact=True).fill('friend-private-password')
+        friend.get_by_label('CONFIRM PASSWORD', exact=True).fill('friend-private-password')
+        friend.get_by_role('button', name='CREATE MY ACCOUNT', exact=True).click()
+        expect(friend.get_by_role('button', name='Share', exact=True)).to_be_visible()
+        expect(friend.get_by_role('navigation', name='Shared with me')).to_have_count(0)
+
+        for topic, label in (('shared', 'Shared methods'), ('private', 'Private work')):
+            assert owner.request.post(account_site + '/api/topics', data={'id': topic, 'label': label}).ok
+        assert owner.request.post(account_site + '/api/papers', data={
+            'title': 'A shared result in machine learning', 'projects': ['shared', 'private'],
+            'abstract': 'The public abstract describes a new measurement.', 'notes': 'Private analysis',
+            'canonical_url': 'https://example.org/shared', 'authors': ['Fixture Author'],
+            'doi': '10.5555/corpus-browser-sharing'
+        }).ok
+        assert owner.request.post(account_site + '/api/papers', data={
+            'title': 'A private baseline paper', 'projects': ['private']
+        }).ok
+        owner.reload()
+        owner.get_by_role('button', name='Share', exact=True).press('Enter')
+        dialog = owner.get_by_role('dialog', name='Share your library')
+        email = dialog.get_by_label('Sign-in email')
+        expect(email).to_be_focused()
+        email.fill('friend@example.org')
+        expect(dialog.get_by_role('radio', name='Selected projects')).to_be_checked()
+        dialog.get_by_role('checkbox', name='Shared methods').check()
+        dialog.get_by_role('button', name='Share', exact=True).click()
+        edit = dialog.get_by_role('button', name='Edit access for friend@example.org')
+        expect(edit).to_be_visible()
+
+        friend.reload()
+        nav = friend.get_by_role('navigation', name='Shared with me')
+        nav.get_by_role('link', name='Administrator’s library').click()
+        expect(friend.get_by_text('Read only')).to_be_visible()
+        expect(friend.get_by_role('combobox', name='Shared project').locator('option')).to_have_count(2)
+        search = friend.get_by_role('searchbox', name='Search shared library')
+        search.fill('Private analysis')
+        expect(friend.get_by_text('No shared papers match.')).to_be_visible()
+        search.fill('new measurement')
+        result = friend.get_by_role('link', name='A shared result in machine learning', exact=False)
+        result.click()
+        expect(friend.get_by_role('heading', name='A shared result in machine learning')).to_be_visible()
+        expect(friend.get_by_role('link', name='Paper ↗')).to_have_attribute('href', 'https://example.org/shared')
+        expect(friend.get_by_text('Private analysis', exact=True)).to_have_count(0)
+        expect(friend.get_by_role('option', name='Private work')).to_have_count(0)
+        expect(friend.get_by_role('button', name='EDIT', exact=True)).to_have_count(0)
+        expect(friend.get_by_role('button', name='SQL', exact=True)).to_have_count(0)
+
+        friend.set_viewport_size({'width': 390, 'height': 844})
+        friend.reload()
+        expect(friend.get_by_role('heading', name='A shared result in machine learning')).to_be_visible()
+        friend.get_by_role('button', name='Back to shared papers').click()
+        expect(result).to_be_visible()
+        expect(nav).to_be_visible()
+
+        edit.click()
+        dialog.get_by_role('radio', name='Entire library').check()
+        expect(dialog.get_by_text('Includes Unfiled and future projects.')).to_be_visible()
+        dialog.get_by_role('button', name='Save changes').click()
+        expect(dialog.get_by_text('Entire library', exact=True)).to_be_visible()
+        friend.reload()
+        expect(friend.get_by_role('link', name='A private baseline paper')).to_be_visible()
+
+        edit.click()
+        dialog.get_by_role('button', name='Remove access').click()
+        dialog.get_by_role('button', name='Remove access').click()
+        expect(edit).to_have_count(0)
+        dialog.get_by_role('button', name='Close sharing').click()
+        expect(owner.get_by_role('button', name='Share', exact=True)).to_be_focused()
+        friend.reload()
+        expect(friend.get_by_text('This shared library is unavailable')).to_be_visible()
+        expect(nav).to_have_count(0)
+        friend.get_by_role('link', name='Library', exact=True).click()
+        assert friend.request.get(account_site + '/api/papers').json()['total'] == 0
+
+
 def test_admin_sets_claude_keys_and_switches_people(account_site, browser, tmp_path):
     with open_page(browser) as admin:
         admin.goto(account_site)

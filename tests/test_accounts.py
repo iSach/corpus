@@ -1,7 +1,7 @@
 """Invite lifecycle, administrator boundaries, and private-library isolation."""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 import time
 
 import pytest
@@ -43,6 +43,136 @@ def join(app, invite):
     response = client.post('/api/invitations/accept', json={'token':token(invite), 'password':MEMBER_PASSWORD})
     assert response.status_code == 200, response.text
     return client, response.json()['user']
+
+def test_sharing_limits_search_and_detail_to_approved_papers_in_granted_projects(site):
+    app, owner, settings = site
+    friend, friend_user = join(app, invitation(owner))
+    stranger, _ = join(app, invitation(owner, 'stranger@example.org'))
+
+    def project(topic_id, label):
+        assert owner.post('/api/topics', json={'id': topic_id, 'label': label}).is_success
+
+    def add(title, **metadata):
+        response = owner.post('/api/papers', json={'title': title, **metadata})
+        assert response.is_success, response.text
+        return response.json()['paper']['id']
+
+    project('public-project', 'Public project')
+    project('private-project', 'Private project')
+    paper_id = add('Experiments with conditional distributions',
+                   field='private-project', projects=['private-project', 'public-project'],
+                   authors=['Amelia Researcher'], abstract='Simulation of epistemic uncertainty.',
+                   doi='10.5555/corpus-shared', notes='Confidential notesecret',
+                   rel=9, state='reviewed', starred=True, tags=['tagsecret'],
+                   artifacts=[{'kind': 'pdf', 'url': 'https://example.org/paper.pdf'}])
+    private_id = add('Private baseline validation', projects=['private-project'])
+    unfiled_id = add('Independent result')
+    with connection(settings) as db:
+        upload_id = db.execute(
+            "INSERT INTO artifacts(paper_id,kind,url,local_path) VALUES(?,'pdf','upload:private','/private.pdf')",
+            (paper_id,),
+        ).lastrowid
+        db.execute('INSERT INTO pdf_text(paper_id,artifact_id,page,text) VALUES(?,?,1,?)',
+                   (paper_id, upload_id, 'uploadsecret'))
+        run = add_run(db, 'fixture', 'Pending candidate')
+        pending_id = write_paper(db, validate_paper(db, {
+            'title': 'Pending candidate', 'projects': ['public-project']
+        }), run, admission='pending')
+
+    path = '/api/shared/owner'
+
+    def detail_path(paper_id):
+        return f'{path}/paper?{urlencode({"id": paper_id})}'
+
+    detail = detail_path(paper_id)
+    assert friend.get(detail).status_code == 404
+    assert stranger.get(path).status_code == 404
+    assert not friend.get('/api/shares').json()['received']
+    assert owner.post('/api/shares', json={'email': 'friend@example.org', 'mode': 'selected', 'projects': []}).status_code == 400
+    assert owner.post('/api/shares', json={'email': 'friend@example.org', 'mode': 'selected',
+                                          'projects': ['missing']}).status_code == 400
+    grant = {'email': 'Friend@Example.org', 'mode': 'selected', 'projects': ['public-project']}
+    assert owner.post('/api/shares', json=grant).status_code == 201
+    assert owner.post('/api/shares', json={**grant, 'mode': 'all'}).status_code == 409
+    assert owner.get('/api/shares').json()['sent'][0]['projects'] == ['public-project']
+    assert friend.get('/api/shares').json()['received'] == [{'id': 'owner', 'email': None}]
+    assert not stranger.get('/api/shares').json()['received']
+    assert stranger.get(detail).status_code == 404
+    assert owner.get(path).status_code == 404
+
+    result = friend.get(path).json()
+    assert result['total'] == 1
+    assert [topic['id'] for topic in result['projects']] == ['public-project']
+    assert result['papers'] == [{
+        'id': paper_id, 'title': 'Experiments with conditional distributions',
+        'authors': ['Amelia Researcher'], 'venue': '', 'year': None
+    }]
+    response = friend.get(detail)
+    assert response.is_success, response.text
+    shared = response.json()
+    assert [topic['id'] for topic in shared['projects']] == ['public-project']
+    assert shared['artifacts'] == [{'kind': 'pdf', 'url': 'https://example.org/paper.pdf'}]
+    assert set(shared) == {'id', 'title', 'authors', 'venue', 'year', 'abstract',
+                           'canonical_url', 'doi', 'arxiv_id', 'openreview_id', 'projects', 'artifacts'}
+    for query in ('Amelia uncertainty', '10.5555/corpus-shared', 'conditional'):
+        assert friend.get(path, params={'q': query}).json()['total'] == 1
+    for query in ('notesecret', 'tagsecret', 'uploadsecret', 'Private baseline', 'notes:notesecret'):
+        assert friend.get(path, params={'q': query}).json()['total'] == 0
+    assert friend.get(path, params={'project': 'private-project'}).json()['total'] == 0
+    assert friend.get(path, params={'project': 'public-project'}).json()['total'] == 1
+    for hidden_id in (pending_id, private_id, unfiled_id):
+        assert friend.get(detail_path(hidden_id)).status_code == 404
+    assert friend.get(f'/api/artifacts/{upload_id}/file').status_code == 404
+    assert friend.patch(detail, json={'notes': 'overwrite'}).status_code == 405
+    assert friend.get('/api/papers').json()['total'] == 0
+    assert friend.delete('/api/paper', params={'id': paper_id}).status_code == 404
+
+    live_id = add('A second public result', projects=['public-project'])
+    assert friend.get(detail_path(live_id)).is_success
+    assert friend.get(path, params={'limit': 1, 'offset': 1}).json()['total'] == 2
+
+    manage = f"/api/shares/{friend_user['id']}"
+    assert stranger.put(manage, json={'mode': 'all'}).status_code == 404
+    assert stranger.delete(manage).is_success
+    assert friend.get(detail).is_success
+    assert owner.put(manage, json={'mode': 'all'}).is_success
+    project('new-project', 'New project after sharing')
+    new_id = add('Longitudinal measurement after sharing', projects=['new-project'])
+    assert friend.get(path).json()['total'] == 5
+    assert friend.get(detail_path(new_id)).is_success
+    assert friend.get(detail_path(unfiled_id)).is_success
+    assert friend.get(detail_path(pending_id)).status_code == 404
+    assert owner.put(manage, json={'mode': 'selected', 'projects': ['new-project']}).is_success
+    assert friend.get(detail).status_code == 404
+    assert friend.get(detail_path(new_id)).is_success
+    assert owner.delete(manage).is_success
+    assert friend.get(path).status_code == 404
+    assert not friend.get('/api/shares').json()['received']
+
+
+def test_active_members_can_share_and_api_keys_cannot_open_shared_libraries(site):
+    app, owner, _ = site
+    alice, alice_user = join(app, invitation(owner, 'alice@example.org'))
+    pending = invitation(owner, 'bob@example.org')
+    assert alice.post('/api/shares', json={'email': 'bob@example.org', 'mode': 'all'}).status_code == 404
+    bob, bob_user = join(app, pending)
+    assert alice.post('/api/shares', json={'email': 'alice@example.org', 'mode': 'all'}).status_code == 404
+    assert alice.post('/api/papers', json={'title': 'A paper from a non-admin library'}).is_success
+    assert alice.post('/api/shares', json={'email': 'bob@example.org', 'mode': 'all'}).status_code == 201
+    key = bob.post('/api/account/api-key').json()['token']
+    path = f"/api/shared/{alice_user['id']}"
+    assert bob.get(path).json()['total'] == 1
+    for endpoint in (path, '/api/shares'):
+        assert bob.get(endpoint, headers={'Authorization': f'Bearer {key}'}).status_code == 403
+        assert TestClient(app, base_url=ORIGIN).get(endpoint).status_code == 401
+    assert owner.get(path).status_code == 404
+    assert owner.post(f"/api/admin/accounts/{alice_user['id']}/status", json={'status': 'disabled'}).is_success
+    assert not bob.get('/api/shares').json()['received']
+    assert bob.get(path).status_code == 404
+    assert owner.post(f"/api/admin/accounts/{alice_user['id']}/status", json={'status': 'active'}).is_success
+    assert bob.get(path).is_success
+    assert owner.post(f"/api/admin/accounts/{bob_user['id']}/status", json={'status': 'disabled'}).is_success
+    assert bob.get(path).status_code == 401
 
 
 def test_existing_library_becomes_admin_without_moving_or_replacing_data(tmp_path):
